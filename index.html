@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Reparto de huevos en vivo</title>
+<meta name="description" content="Mirá en el mapa, en tiempo real, por dónde va el reparto de huevos.">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+/* VOICE friendly, neighbourhood delivery. IDEA a delivery ticket stuck on a map.
+   PICTURE the live map is the page. COLOUR yolk yellow, shell cream, ink brown.
+   TYPE system sans, big status line. LAYOUT full-screen map, card at the bottom. */
+:root{--yolk:#f4b000;--ink:#2b1d0e;--shell:#fffaf0;--ok:#1f9d55;--bad:#d64545;--muted:#7a6a55}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0;height:100%;background:var(--shell);color:var(--ink);font:16px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+#map{position:fixed;inset:0;z-index:1}
+.card{position:fixed;left:0;right:0;bottom:0;z-index:5;background:var(--shell);border-radius:18px 18px 0 0;box-shadow:0 -6px 24px rgba(0,0,0,.18);padding:16px max(16px,env(safe-area-inset-left)) calc(16px + env(safe-area-inset-bottom));max-width:640px;margin:0 auto}
+h1{font-size:20px;margin:0 0 4px;line-height:1.15}
+.st{display:flex;align-items:center;gap:10px;font-size:17px;font-weight:600}
+.dot{width:12px;height:12px;border-radius:50%;background:var(--muted);flex:none}
+.dot.on{background:var(--ok);box-shadow:0 0 0 0 rgba(31,157,85,.6);animation:p 1.6s infinite}
+.dot.off{background:var(--bad)}
+@keyframes p{70%{box-shadow:0 0 0 10px rgba(31,157,85,0)}100%{box-shadow:0 0 0 0 rgba(31,157,85,0)}}
+@media(prefers-reduced-motion:reduce){.dot.on{animation:none}}
+.sub{color:var(--muted);font-size:14px;margin-top:4px}
+.row{display:flex;gap:10px;margin-top:12px;flex-wrap:wrap}
+button{font:inherit;font-weight:700;border:0;border-radius:12px;min-height:48px;padding:0 18px;cursor:pointer;background:#efe5d2;color:var(--ink)}
+button.big{flex:1;font-size:18px;background:var(--yolk)}
+button.stop{background:var(--bad);color:#fff}
+button:focus-visible{outline:3px solid var(--ink);outline-offset:2px}
+.hide{display:none!important}
+.egg{width:34px;height:42px;background:#fff;border:3px solid var(--yolk);border-radius:50% 50% 50% 50%/60% 60% 40% 40%;box-shadow:0 3px 8px rgba(0,0,0,.35);display:grid;place-items:center;font-size:12px;font-weight:800;color:var(--ink)}
+.egg.old{border-color:#999;opacity:.7}
+.warn{background:#fff1c7;border-radius:10px;padding:10px 12px;font-size:14px;margin-top:10px}
+.link{font-size:13px;word-break:break-all;color:var(--muted);margin-top:8px}
+</style>
+</head>
+<body>
+<div id="map"></div>
+
+<!-- Vista CLIENTE -->
+<section class="card" id="cliente">
+  <h1>Reparto de huevos 🥚</h1>
+  <div class="st"><span class="dot" id="cDot"></span><span id="cTxt">Conectando…</span></div>
+  <div class="sub" id="cSub">Esperando la ubicación del repartidor.</div>
+  <div class="row"><button id="cCenter" class="hide">Centrar en el repartidor</button></div>
+</section>
+
+<!-- Vista REPARTIDOR -->
+<section class="card hide" id="repartidor">
+  <h1>Modo repartidor</h1>
+  <div class="st"><span class="dot" id="rDot"></span><span id="rTxt">Sin compartir</span></div>
+  <div class="sub" id="rSub">Tocá el botón y aceptá el permiso de ubicación.</div>
+  <div class="row">
+    <button class="big" id="rStart">▶ Empezar a compartir</button>
+    <button class="big stop hide" id="rStop">■ Terminar reparto</button>
+  </div>
+  <div class="row"><button id="rCopy">Copiar link para clientes</button></div>
+  <div class="link" id="rLink"></div>
+  <div class="warn">Dejá esta pantalla abierta y el celular desbloqueado mientras repartís. Si se apaga la pantalla o cambiás de app, deja de enviar.</div>
+</section>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js"></script>
+<script>
+{
+// ===== Configuración =====
+const params = new URLSearchParams(location.search);
+const CANAL = (params.get('canal') || 'a36d0b199f62').replace(/[^a-zA-Z0-9_-]/g,'');
+const TOPIC = 'reparto-huevos-ar/' + CANAL + '/pos';
+const BROKERS = ['wss://broker.emqx.io:8084/mqtt','wss://test.mosquitto.org:8081/mqtt','wss://broker.hivemq.com:8884/mqtt'];
+const esRepartidor = location.hash.replace('#','') === 'repartidor';
+const START = [-34.6037,-58.3816]; // vista inicial (se reemplaza al llegar la primera ubicación)
+
+const $ = id => document.getElementById(id);
+const map = L.map('map',{zoomControl:false}).setView(START, 12);
+L.control.zoom({position:'topright'}).addTo(map);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'&copy; OpenStreetMap'}).addTo(map);
+const icon = cls => L.divIcon({className:'',html:'<div class="egg '+cls+'">🚚</div>',iconSize:[34,42],iconAnchor:[17,40]});
+let marker = null, circle = null, follow = true;
+function show(lat,lng,acc,old){
+  const ll=[lat,lng];
+  if(!marker){marker=L.marker(ll,{icon:icon(old?'old':'')}).addTo(map);circle=L.circle(ll,{radius:acc||0,color:'#f4b000',weight:1,fillOpacity:.12}).addTo(map);map.setView(ll,16);}
+  else{marker.setLatLng(ll);marker.setIcon(icon(old?'old':''));circle.setLatLng(ll);circle.setRadius(acc||0);if(follow)map.panTo(ll);}
+}
+map.on('dragstart',()=>{follow=false;$('cCenter').classList.remove('hide')});
+
+// ===== Conexión a los servidores de mensajes (redundantes) =====
+const clients = BROKERS.map(url => mqtt.connect(url,{clientId:'rh_'+Math.random().toString(16).slice(2,10),clean:true,reconnectPeriod:3000,connectTimeout:15000,keepalive:30}));
+const anyConnected = () => clients.some(c => c.connected);
+
+function ago(t){const s=Math.max(0,Math.round((Date.now()-t)/1000));if(s<60)return 'hace '+s+' s';const m=Math.round(s/60);return m<60?'hace '+m+' min':'hace '+Math.round(m/60)+' h';}
+
+if(!esRepartidor){
+  // ---------- CLIENTE ----------
+  let last=null;
+  clients.forEach(c=>{
+    c.on('connect',()=>{c.subscribe(TOPIC,{qos:1});render();});
+    c.on('message',(t,buf)=>{try{const d=JSON.parse(buf.toString());if(typeof d.t!=='number')return;if(!last||d.t>last.t){last=d;render();}}catch(e){}});
+    c.on('close',render);
+  });
+  $('cCenter').onclick=()=>{follow=true;$('cCenter').classList.add('hide');if(marker)map.setView(marker.getLatLng(),16);};
+  function render(){
+    const dot=$('cDot'),txt=$('cTxt'),sub=$('cSub');
+    if(!last){dot.className='dot';txt.textContent=anyConnected()?'Esperando al repartidor…':'Conectando…';sub.textContent='Todavía no llegó ninguna ubicación.';return;}
+    const age=(Date.now()-last.t)/1000;
+    if(last.fin){dot.className='dot off';txt.textContent='El reparto terminó';sub.textContent='Última ubicación '+ago(last.t)+'.';show(last.lat,last.lng,last.acc,true);return;}
+    show(last.lat,last.lng,last.acc,age>120);
+    if(age<=120){dot.className='dot on';txt.textContent='Repartidor en camino';}
+    else{dot.className='dot off';txt.textContent='Sin señal del repartidor';}
+    sub.textContent='Actualizado '+ago(last.t)+(last.acc?' · precisión ±'+Math.round(last.acc)+' m':'');
+  }
+  setInterval(render,5000);
+} else {
+  // ---------- REPARTIDOR ----------
+  $('cliente').classList.add('hide');$('repartidor').classList.remove('hide');
+  const linkCliente = location.origin+location.pathname+(params.get('canal')?'?canal='+CANAL:'');
+  $('rLink').textContent = linkCliente;
+  $('rCopy').onclick=async()=>{try{await navigator.clipboard.writeText(linkCliente);$('rCopy').textContent='¡Link copiado!';}catch(e){$('rCopy').textContent='Copialo de abajo';}setTimeout(()=>$('rCopy').textContent='Copiar link para clientes',2500);};
+  let watch=null,lastPos=null,lastSent=0,sent=0,lock=null,beat=null;
+  function publish(d){const msg=JSON.stringify(d);let ok=false;clients.forEach(c=>{if(c.connected){c.publish(TOPIC,msg,{qos:1,retain:true});ok=true;}});return ok;}
+  function status(){
+    if(watch===null)return;
+    const ok=anyConnected();
+    $('rDot').className='dot '+(ok&&lastPos?'on':'off');
+    $('rTxt').textContent=!lastPos?'Buscando GPS…':ok?'Compartiendo en vivo':'Sin internet, reintentando…';
+    $('rSub').textContent=lastPos?('Enviados: '+sent+' · último '+(lastSent?ago(lastSent):'—')+' · precisión ±'+Math.round(lastPos.acc)+' m'):'Esperando la primera ubicación del GPS.';
+  }
+  function send(force){if(!lastPos)return;const now=Date.now();if(!force&&now-lastSent<4000)return;if(publish({...lastPos,t:now})){lastSent=now;sent++;}status();}
+  async function keepAwake(){try{if('wakeLock' in navigator){lock=await navigator.wakeLock.request('screen');}}catch(e){}}
+  document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'&&watch!==null){keepAwake();send(true);}});
+  $('rStart').onclick=()=>{
+    if(!('geolocation' in navigator)){$('rSub').textContent='Este navegador no permite ubicación.';return;}
+    watch=navigator.geolocation.watchPosition(p=>{
+      lastPos={lat:p.coords.latitude,lng:p.coords.longitude,acc:p.coords.accuracy,vel:p.coords.speed};
+      show(lastPos.lat,lastPos.lng,lastPos.acc,false);send(false);
+    },e=>{$('rDot').className='dot off';$('rTxt').textContent=e.code===1?'Permiso de ubicación denegado':'No se pudo leer el GPS';$('rSub').textContent=e.code===1?'Activá la ubicación para este sitio en los ajustes del navegador y recargá.':'Probá al aire libre o revisá que el GPS esté activo.';},{enableHighAccuracy:true,maximumAge:3000,timeout:20000});
+    beat=setInterval(()=>send(true),20000);
+    keepAwake();
+    $('rStart').classList.add('hide');$('rStop').classList.remove('hide');status();
+  };
+  $('rStop').onclick=()=>{
+    if(watch!==null)navigator.geolocation.clearWatch(watch);watch=null;clearInterval(beat);
+    if(lastPos)publish({...lastPos,t:Date.now(),fin:true});
+    try{lock&&lock.release();}catch(e){}
+    $('rStop').classList.add('hide');$('rStart').classList.remove('hide');
+    $('rDot').className='dot';$('rTxt').textContent='Reparto terminado';$('rSub').textContent='Los clientes ven que terminaste. Tocá Empezar para volver a compartir.';
+  };
+  clients.forEach(c=>{c.on('connect',status);c.on('close',status);});
+  setInterval(status,5000);
+}
+}
+</script>
+</body>
+</html>
